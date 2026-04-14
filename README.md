@@ -1,36 +1,154 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Hauze — AIネイティブ業務チャット
 
-## Getting Started
+> 自分のAIを持ち込んで参加できるコミュニティチャット。  
+> Slack/Discordの次の形。AIエージェントがボットではなく、**ファーストクラスのメンバー**として参加するワークスペース。
 
-First, run the development server:
+[![Next.js](https://img.shields.io/badge/Next.js-15-black)](https://nextjs.org)
+[![Supabase](https://img.shields.io/badge/Supabase-PostgreSQL%20%2B%20Realtime-green)](https://supabase.com)
+[![Claude](https://img.shields.io/badge/AI-Claude%20Sonnet%204.6-orange)](https://anthropic.com)
+
+---
+
+## コンセプト
+
+| 既存の課題 | Hauzeの解決策 |
+|---|---|
+| Slackのボットは全員で共有する1体 | **ユーザーごとに専属AI秘書** |
+| LINEボットはシングルチャンネル・セッション衝突 | チャンネル分離 + AI独立メモリ |
+| AIは後付け機能 | AI-firstの設計、全操作にAIが関与 |
+| 大企業向けで重い | SMB〜コミュニティ向け、軽量PWA |
+
+---
+
+## 機能一覧
+
+- **Per-User AI Secretary** — 各ユーザーが専属のAI秘書を持つ。`@ai` で呼び出し
+- **Supabase Realtime チャット** — チャンネル分離・リアルタイム同期
+- **音声入力** — Web Speech API による日本語音声認識
+- **AI メモリ** — pgvector で過去の会話・指示を記憶・意味検索
+- **BYOK** — ユーザーが自分のAPIキーを持ち込み可能
+- **PWA** — モバイルでホーム画面追加・オフライン対応
+
+---
+
+## 技術スタック
+
+| 用途 | 技術 |
+|---|---|
+| フレームワーク | Next.js 15 (App Router) |
+| スタイリング | Tailwind CSS v4 |
+| 認証・DB・Realtime | Supabase (PostgreSQL + RLS + Realtime) |
+| AI推論 | Anthropic Claude SDK (`claude-sonnet-4-6`) |
+| AIメモリ | pgvector (ベクトル類似検索) |
+| UI コンポーネント | Radix UI |
+| PWA | manifest.json + Next.js |
+
+---
+
+## セットアップ
+
+### 1. リポジトリのクローン
+
+```bash
+git clone https://github.com/YOUR_USERNAME/hauze.git
+cd hauze
+npm install
+```
+
+### 2. 環境変数の設定
+
+```bash
+cp .env.example .env.local
+```
+
+`.env.local` を編集：
+
+```env
+# Supabase (https://supabase.com/dashboard でプロジェクト作成後に取得)
+NEXT_PUBLIC_SUPABASE_URL=https://xxxx.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJ...
+
+# Anthropic (https://console.anthropic.com でAPIキー取得)
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+### 3. Supabase スキーマの適用
+
+Supabase ダッシュボード → **SQL Editor** で以下のファイルの内容を貼り付けて実行：
+
+```
+supabase/migrations/001_initial_schema.sql
+```
+
+または Supabase CLI を使う場合：
+
+```bash
+supabase link --project-ref YOUR_PROJECT_REF
+supabase db push
+```
+
+### 4. 開発サーバーの起動
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+[http://localhost:3000](http://localhost:3000) を開く。
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+---
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## ディレクトリ構成
 
-## Learn More
+```
+hauze/
+├── src/
+│   ├── app/
+│   │   ├── (auth)/              # 認証ページ（ログイン・新規登録）
+│   │   ├── (app)/               # 認証済みページ
+│   │   │   └── channels/[id]/   # チャンネルチャット画面
+│   │   └── api/
+│   │       ├── ai/secretary/    # AI秘書ストリーミングAPI
+│   │       ├── channels/        # メッセージCRUD API
+│   │       └── integrations/    # 外部サービス連携API (→ SPEC.md)
+│   ├── components/
+│   │   ├── chat/                # チャット入力・メッセージ・音声入力
+│   │   └── layout/              # サイドバー・ヘッダー
+│   ├── lib/
+│   │   ├── ai/secretary.ts      # AI秘書ロジック（メモリ付き）
+│   │   └── supabase/            # Supabaseクライアント
+│   ├── middleware.ts             # 認証ガード
+│   └── types/index.ts           # 型定義
+├── supabase/
+│   └── migrations/              # DBスキーマ
+├── public/
+│   └── manifest.json            # PWA設定
+├── .env.example
+├── README.md                    # このファイル
+└── SPEC.md                      # 統合仕様書（unoramenappver1 連携）
+```
 
-To learn more about Next.js, take a look at the following resources:
+---
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## AI秘書の使い方
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+チャット入力欄で `@ai` から始めるとAI秘書に質問できる：
 
-## Deploy on Vercel
+```
+@ai 今週のシフトをまとめてくれる？
+@ai 昨日の売上データ教えて
+@ai タスクをBさんに依頼しておいて
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+AI秘書は過去の会話・指示を記憶し、次回以降も文脈を引き継ぐ。
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+---
+
+## 外部連携（unoramenappver1）
+
+[SPEC.md](./SPEC.md) を参照。双方向のデータフローとAPIインターフェースが定義されている。
+
+---
+
+## ライセンス
+
+MIT
