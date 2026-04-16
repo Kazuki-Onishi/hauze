@@ -88,30 +88,42 @@ export default function ChannelPage({ params }: ChannelPageProps) {
   }, [channelId])
 
   const handleSendMessage = useCallback(
-    async (content: string) => {
+    async (content: string, attachments?: import('@/types').MessageAttachment[]) => {
       await fetch(`/api/channels/${channelId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content, message_type: 'text' }),
+        body: JSON.stringify({
+          content,
+          message_type: attachments?.some((a) => a.type === 'image') ? 'image' : 'text',
+          metadata: attachments?.length ? { attachments } : undefined,
+        }),
       })
     },
     [channelId]
   )
 
   const handleAskAI = useCallback(
-    async (userMessage: string) => {
+    async (userMessage: string, attachments?: import('@/types').MessageAttachment[]) => {
+      const displayContent = attachments?.length
+        ? `@ai ${userMessage || '(添付ファイル)'}`
+        : `@ai ${userMessage}`
+
       // ユーザーのメッセージをチャンネルに投稿
       await fetch(`/api/channels/${channelId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: `@ai ${userMessage}`, message_type: 'text' }),
+        body: JSON.stringify({
+          content: displayContent,
+          message_type: 'text',
+          metadata: attachments?.length ? { attachments } : undefined,
+        }),
       })
 
       // AI秘書にストリーミングリクエスト
       const response = await fetch('/api/ai/secretary', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: userMessage, channelId, workspaceId }),
+        body: JSON.stringify({ message: userMessage, channelId, workspaceId, attachments }),
       })
 
       if (!response.ok || !response.body) return
