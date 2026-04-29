@@ -12,9 +12,10 @@ interface SidebarProps {
   channels: Channel[]
   profile: Profile
   workspaceName: string
+  workspaceId: string | null
 }
 
-export function Sidebar({ channels, profile, workspaceName }: SidebarProps) {
+export function Sidebar({ channels, profile, workspaceName, workspaceId }: SidebarProps) {
   const pathname = usePathname()
   const router = useRouter()
   const supabase = createClient()
@@ -22,6 +23,22 @@ export function Sidebar({ channels, profile, workspaceName }: SidebarProps) {
   async function handleSignOut() {
     await supabase.auth.signOut()
     router.push('/login')
+  }
+
+  async function handleAddChannel() {
+    if (!workspaceId) return
+    const name = window.prompt('チャンネル名を入力してください')
+    if (!name?.trim()) return
+
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) return
+
+    await supabase.from('channels').insert({
+      workspace_id: workspaceId,
+      name: name.trim(),
+      created_by: user.id,
+    })
+    router.refresh()
   }
 
   return (
@@ -37,7 +54,7 @@ export function Sidebar({ channels, profile, workspaceName }: SidebarProps) {
           <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
             チャンネル
           </span>
-          <button className="rounded p-0.5 hover:bg-zinc-700 text-zinc-400 hover:text-white">
+          <button onClick={handleAddChannel} className="rounded p-0.5 hover:bg-zinc-700 text-zinc-400 hover:text-white">
             <Plus size={14} />
           </button>
         </div>

@@ -77,6 +77,32 @@ export const secretaryTools: ClaudeTool[] = [
       required: ['query'],
     },
   },
+  {
+    name: 'dispatch_fix',
+    description: 'Mac miniの自動修正エージェントにコード修正を指示する。「このエラーを直して」「unoramenの〇〇を修正して」「〇〇を実装して」などに使う。hauzeとunoramenappver1の両リポジトリを修正できる。',
+    input_schema: {
+      type: 'object',
+      properties: {
+        repo: {
+          type: 'string',
+          description: '修正対象リポジトリ。"hauze"（このチャットアプリ）または "unoramen"（飲食業務管理アプリ）',
+        },
+        instruction: {
+          type: 'string',
+          description: '修正内容の自然言語指示。具体的に何をどう直すか説明する',
+        },
+        error_message: {
+          type: 'string',
+          description: 'エラーメッセージ（あれば）',
+        },
+        file_path: {
+          type: 'string',
+          description: '対象ファイルパス（あれば）',
+        },
+      },
+      required: ['repo', 'instruction'],
+    },
+  },
 ]
 
 /**
@@ -200,6 +226,48 @@ export async function executeTool(
 
       if (!data || data.length === 0) return `"${query}" に関する記憶は見つかりませんでした。`
       return data.map((m) => `[${m.memory_type}] ${m.content}`).join('\n')
+    }
+
+    case 'dispatch_fix': {
+      const agentUrl = process.env.ERROR_AGENT_URL
+      const secret = process.env.ERROR_AGENT_SECRET
+      if (!agentUrl || !secret) return 'Error Fix Agent の接続設定がありません（ERROR_AGENT_URL / ERROR_AGENT_SECRET）。'
+
+      const repo = String(input.repo ?? 'hauze')
+      const instruction = String(input.instruction ?? '')
+      const errorMessage = String(input.error_message ?? instruction)
+      const filePath = input.file_path ? String(input.file_path) : undefined
+
+      const errorLogId = `manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+      try {
+        const res = await fetch(`${agentUrl}/fix`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-agent-secret': secret,
+          },
+          body: JSON.stringify({
+            error_log_id: errorLogId,
+            source: 'hauze-chat',
+            level: 'manual',
+            message: errorMessage,
+            repo_key: repo,
+            instruction,
+            ...(filePath ? { file_path: filePath } : {}),
+          }),
+        })
+
+        if (!res.ok) {
+          const text = await res.text()
+          return `修正指示の送信に失敗しました（${res.status}）: ${text}`
+        }
+
+        const data = await res.json() as { ok: boolean; queued: number }
+        return `✅ ${repo} の修正指示をMac miniに送信しました（キュー: ${data.queued}件）\n修正完了後、自動でgit push & Vercelデプロイされます。`
+      } catch (e) {
+        return `Error Fix Agent への接続に失敗しました: ${String(e)}`
+      }
     }
 
     default:

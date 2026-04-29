@@ -129,7 +129,7 @@ create table public.messages (
   user_id      uuid references public.profiles(id) on delete set null,
   ai_user_id   uuid references public.profiles(id) on delete set null, -- どのユーザーのAIが送ったか
   content      text not null,
-  message_type text not null default 'text' check (message_type in ('text', 'voice', 'ai', 'system')),
+  message_type text not null default 'text' check (message_type in ('text', 'voice', 'ai', 'system', 'image', 'file')),
   metadata     jsonb not null default '{}',
   created_at   timestamptz not null default now()
 );
@@ -169,6 +169,7 @@ create table public.ai_memories (
   embedding    vector(1536),        -- text-embedding-3-small
   memory_type  text not null default 'conversation'
                 check (memory_type in ('conversation', 'task', 'preference', 'fact')),
+  importance   int not null default 2 check (importance between 1 and 5),
   created_at   timestamptz not null default now()
 );
 

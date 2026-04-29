@@ -28,8 +28,25 @@ app.use(express.json())
 
 const PORT = process.env.PORT ?? 3010
 const AGENT_SECRET = process.env.ERROR_AGENT_SECRET ?? ''
-const REPO_PATH = process.env.REPO_PATH ?? '/Users/onish/hauze'
 const MAX_CONCURRENT = 1  // 同時修正は1件だけ（競合防止）
+
+// ── リポジトリ設定（マルチリポジトリ対応）──────────────────
+const REPOS: Record<string, { path: string; contextFile: string; branch: string }> = {
+  hauze: {
+    path: process.env.HAUZE_REPO_PATH ?? '/Users/onish/hauze',
+    contextFile: join(import.meta.dirname, 'context/hauze.md'),
+    branch: process.env.HAUZE_BRANCH ?? 'master',
+  },
+  unoramen: {
+    path: process.env.UNORAMEN_REPO_PATH ?? '/Users/onish/unoramenappver1',
+    contextFile: join(import.meta.dirname, 'context/unoramen.md'),
+    branch: process.env.UNORAMEN_BRANCH ?? 'main',
+  },
+}
+
+function getRepo(repoKey: string) {
+  return REPOS[repoKey] ?? REPOS.hauze
+}
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
 const supabase = createClient(
@@ -48,7 +65,9 @@ interface FixRequest {
   stack_trace?: string
   file_path?: string
   line_number?: number
-  repo_path: string
+  repo_path: string       // 後方互換: 直接パス指定
+  repo_key?: string       // 'hauze' | 'unoramen'（推奨）
+  instruction?: string    // Hauze チャットからの自然言語指示
 }
 
 // ── ヘルスチェック ──────────────────────────────────────
@@ -57,7 +76,7 @@ app.get('/health', (_req, res) => {
     status: 'ok',
     isFixing,
     queueLength: queue.length,
-    repoPath: REPO_PATH,
+    repos: Object.fromEntries(Object.entries(REPOS).map(([k, v]) => [k, v.path])),
   })
 })
 
@@ -102,20 +121,32 @@ async function processQueue() {
 
 // ── メイン: エラー修正フロー ─────────────────────────────
 async function fixError(req: FixRequest) {
-  const repoPath = resolve(req.repo_path)
-  console.log(`\n🔧 修正開始 [${req.error_log_id}]`)
+  // repo_key 優先、なければ repo_path から推定
+  const repoKey = req.repo_key
+    ?? (req.repo_path.includes('unoramen') ? 'unoramen' : 'hauze')
+  const repo = getRepo(repoKey)
+  const repoPath = req.repo_path ? resolve(req.repo_path) : resolve(repo.path)
+
+  console.log(`\n🔧 修正開始 [${req.error_log_id}] repo=${repoKey}`)
   console.log(`   メッセージ: ${req.message}`)
   console.log(`   ファイル: ${req.file_path ?? '不明'}`)
 
   // DB を 'fixing' に更新
   await updateStatus(req.error_log_id, 'fixing')
 
+  // ── 0. リポジトリ用コンテキストファイルを読み込む ─────────
+  let repoContext = ''
+  if (existsSync(repo.contextFile)) {
+    repoContext = readFileSync(repo.contextFile, 'utf-8')
+    console.log(`   📄 コンテキスト読み込み: ${repo.contextFile}`)
+  }
+
   // ── 1. 関連ファイルを収集 ──────────────────────────────
   const context = await buildContext(repoPath, req)
 
   // ── 2. Claude にエラー分析・修正方針を聞く ──────────────
   console.log('🤖 Claude で分析中...')
-  const analysis = await analyzeError(req, context)
+  const analysis = await analyzeError(req, context, repoContext)
   console.log(`   分析結果: ${analysis.summary}`)
 
   if (analysis.confidence < 0.6) {
@@ -126,7 +157,7 @@ async function fixError(req: FixRequest) {
 
   // ── 3. Claude Code CLI で実際に修正 ─────────────────────
   console.log('✏️  Claude Code で修正中...')
-  const fixResult = await runClaudeCode(repoPath, req, analysis)
+  await runClaudeCode(repoPath, req, analysis, repoContext)
 
   // ── 4. TypeScript ビルドチェック ─────────────────────────
   console.log('🔍 型チェック中...')
@@ -156,7 +187,7 @@ async function fixError(req: FixRequest) {
     }
 
     execSync(`git commit -m ${JSON.stringify(commitMsg)}`, { cwd: repoPath })
-    execSync('git push origin master', { cwd: repoPath })
+    execSync(`git push origin ${repo.branch}`, { cwd: repoPath })
     console.log('   ✅ プッシュ完了 → Vercel が自動デプロイ')
   } catch (e) {
     console.error('   git 操作失敗:', e)
@@ -215,10 +246,13 @@ interface Analysis {
   targetFiles: string[]
 }
 
-async function analyzeError(req: FixRequest, context: string): Promise<Analysis> {
+async function analyzeError(req: FixRequest, context: string, repoContext: string): Promise<Analysis> {
   const response = await anthropic.messages.create({
     model: 'claude-sonnet-4-6',
     max_tokens: 1024,
+    system: repoContext
+      ? `あなたはコードの自動修正エージェントです。以下のシステムコンテキストを踏まえて分析してください。\n\n${repoContext}`
+      : 'あなたはコードの自動修正エージェントです。',
     messages: [{
       role: 'user',
       content: `以下の本番エラーを分析して、修正方針をJSONで返してください。
@@ -227,6 +261,7 @@ async function analyzeError(req: FixRequest, context: string): Promise<Analysis>
 - メッセージ: ${req.message}
 - ファイル: ${req.file_path ?? '不明'} L${req.line_number ?? '?'}
 - レベル: ${req.level}
+${req.instruction ? `- 追加指示: ${req.instruction}` : ''}
 
 ${context}
 
@@ -250,7 +285,12 @@ ${context}
 }
 
 // ── Claude Code CLI で実際に修正 ─────────────────────────
-async function runClaudeCode(repoPath: string, req: FixRequest, analysis: Analysis): Promise<string> {
+async function runClaudeCode(
+  repoPath: string,
+  req: FixRequest,
+  analysis: Analysis,
+  repoContext: string
+): Promise<string> {
   const instruction = [
     `本番エラーを修正してください。`,
     ``,
@@ -261,10 +301,12 @@ async function runClaudeCode(repoPath: string, req: FixRequest, analysis: Analys
     `## 修正方針`,
     analysis.fixInstruction,
     ``,
+    req.instruction ? `## 追加指示\n${req.instruction}` : '',
     `## 注意`,
     `- TypeScriptの型エラーが出ないようにしてください`,
     `- 最小限の変更で修正してください`,
     `- テストは変更しないでください`,
+    repoContext ? `\n## プロジェクト規約（必ず守ること）\n${repoContext.slice(0, 3000)}` : '',
   ].filter(Boolean).join('\n')
 
   try {
@@ -304,7 +346,7 @@ app.listen(PORT, () => {
   console.log(`
 🤖 Hauze Error Fix Agent 起動
    ポート: ${PORT}
-   リポジトリ: ${REPO_PATH}
+   リポジトリ: hauze=${REPOS.hauze.path} / unoramen=${REPOS.unoramen.path}
    待機中...
 `)
 })

@@ -1,9 +1,9 @@
-import Anthropic from '@anthropic-ai/sdk'
+import { GoogleGenerativeAI, type Part, type FunctionDeclaration } from '@google/generative-ai'
 import { createClient } from '@/lib/supabase/server'
 import { secretaryTools, executeTool } from './tools'
 import type { MessageAttachment } from '@/types'
 
-const DEFAULT_MODEL = 'claude-sonnet-4-6'
+const DEFAULT_MODEL = 'gemini-2.0-flash'
 
 export interface SecretaryContext {
   userId: string
@@ -11,12 +11,9 @@ export interface SecretaryContext {
   channelName: string
   userDisplayName: string
   userApiKey?: string | null
-  attachments?: MessageAttachment[]   // 画像・ファイル添付
+  attachments?: MessageAttachment[]
 }
 
-// ────────────────────────────────────────────────
-// メモリ取得（直近10件 + 重要度高いもの）
-// ────────────────────────────────────────────────
 async function retrieveMemories(context: SecretaryContext) {
   const supabase = await createClient()
 
@@ -38,7 +35,6 @@ async function retrieveMemories(context: SecretaryContext) {
       .limit(5),
   ])
 
-  // 重複除去してマージ
   const seen = new Set<string>()
   const merged = [...(important.data ?? []), ...(recent.data ?? [])].filter((m) => {
     if (seen.has(m.content)) return false
@@ -49,9 +45,6 @@ async function retrieveMemories(context: SecretaryContext) {
   return merged
 }
 
-// ────────────────────────────────────────────────
-// 会話を自動要約してメモリに保存
-// ────────────────────────────────────────────────
 async function autoSaveMemory(
   userMessage: string,
   aiResponse: string,
@@ -59,7 +52,6 @@ async function autoSaveMemory(
 ) {
   const supabase = await createClient()
 
-  // タスク・好み・ファクトを検出して保存（シンプルなキーワードマッチ）
   const taskKeywords = ['してください', 'お願い', 'やっておいて', '頼む', 'タスク', 'TODO']
   const preferenceKeywords = ['好き', '嫌い', '毎回', 'いつも', 'デフォルト', '設定して']
   const factKeywords = ['覚えておいて', '記憶して', 'メモして', '忘れないで']
@@ -84,9 +76,6 @@ async function autoSaveMemory(
   })
 }
 
-// ────────────────────────────────────────────────
-// メインエントリ: AI秘書にメッセージを送る（ストリーミング）
-// ────────────────────────────────────────────────
 export async function askSecretary(
   userMessage: string,
   context: SecretaryContext
@@ -112,38 +101,43 @@ export async function askSecretary(
 - 重要な指示や情報は \`save_memory\` で記憶する
 - 計算が必要な場合は \`calculate\` を使う${memorySection}`
 
-  const client = new Anthropic({
-    apiKey: context.userApiKey ?? process.env.ANTHROPIC_API_KEY,
+  const apiKey = context.userApiKey ?? process.env.GEMINI_API_KEY ?? ''
+  const genAI = new GoogleGenerativeAI(apiKey)
+
+  const functionDeclarations: FunctionDeclaration[] = secretaryTools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    parameters: tool.input_schema as any,
+  }))
+
+  const model = genAI.getGenerativeModel({
+    model: DEFAULT_MODEL,
+    systemInstruction: systemPrompt,
+    tools: [{ functionDeclarations }],
   })
 
-  // ────── ユーザーメッセージの組み立て（画像対応）──────
-  type SupportedMime = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp'
-  const SUPPORTED: SupportedMime[] = ['image/jpeg', 'image/png', 'image/gif', 'image/webp']
+  // 画像添付をGemini Parts形式に変換
+  const parts: Part[] = []
 
-  const contentBlocks: Anthropic.ContentBlockParam[] = []
-
-  // 画像添付がある場合は Vision として追加
   const images = context.attachments?.filter((a) => a.type === 'image') ?? []
   for (const img of images) {
-    const mime: SupportedMime = SUPPORTED.includes(img.mime_type as SupportedMime)
-      ? (img.mime_type as SupportedMime)
-      : 'image/jpeg'
-
-    contentBlocks.push({
-      type: 'image',
-      source: img.base64
-        ? { type: 'base64', media_type: mime, data: img.base64 }
-        : { type: 'url', url: img.url },
-    })
+    if (img.base64) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mime_type || 'image/jpeg',
+          data: img.base64,
+        },
+      })
+    }
   }
 
-  // ファイル添付がある場合はテキストで補足
   const files = context.attachments?.filter((a) => a.type === 'file') ?? []
   const textContent = files.length > 0
     ? `[添付ファイル: ${files.map((f) => f.name).join(', ')}]\n\n${userMessage}`
     : userMessage
 
-  contentBlocks.push({ type: 'text', text: textContent })
+  parts.push({ text: textContent })
 
   const encoder = new TextEncoder()
 
@@ -151,60 +145,43 @@ export async function askSecretary(
     async start(controller) {
       let fullResponse = ''
 
-      // Tool Use ループ（最大5回まで）
-      const messages: Anthropic.MessageParam[] = [
-        {
-          role: 'user',
-          content: contentBlocks.length === 1 && contentBlocks[0].type === 'text'
-            ? contentBlocks[0].text
-            : contentBlocks,
-        },
-      ]
+      const chat = model.startChat()
+      let chatResult = await chat.sendMessage(parts)
 
       for (let iteration = 0; iteration < 5; iteration++) {
-        const response = await client.messages.create({
-          model: DEFAULT_MODEL,
-          max_tokens: 2048,
-          system: systemPrompt,
-          tools: secretaryTools as Anthropic.Tool[],
-          messages,
-        })
+        const response = chatResult.response
+        const functionCalls = response.functionCalls()
 
-        // テキストブロックをストリーム
-        for (const block of response.content) {
-          if (block.type === 'text') {
-            fullResponse += block.text
-            controller.enqueue(encoder.encode(block.text))
-          }
+        if (!functionCalls || functionCalls.length === 0) {
+          const text = response.text()
+          fullResponse += text
+          controller.enqueue(encoder.encode(text))
+          break
         }
 
-        // ツール呼び出しがなければ終了
-        if (response.stop_reason !== 'tool_use') break
-
         // ツール実行
-        const toolResults: Anthropic.ToolResultBlockParam[] = []
-        for (const block of response.content) {
-          if (block.type !== 'tool_use') continue
-
-          // ツール実行中であることをストリームに流す
-          const notice = `\n\n*🔧 ${block.name} を実行中...*\n\n`
+        const toolResultParts: Part[] = []
+        for (const call of functionCalls) {
+          const notice = `\n\n*🔧 ${call.name} を実行中...*\n\n`
           controller.enqueue(encoder.encode(notice))
 
           const result = await executeTool(
-            block.name,
-            block.input as Record<string, unknown>,
+            call.name,
+            call.args as Record<string, unknown>,
             { userId: context.userId, workspaceId: context.workspaceId }
           )
 
-          toolResults.push({ type: 'tool_result', tool_use_id: block.id, content: result })
+          toolResultParts.push({
+            functionResponse: {
+              name: call.name,
+              response: { result },
+            },
+          })
         }
 
-        // ツール結果を会話履歴に追加してループ継続
-        messages.push({ role: 'assistant', content: response.content })
-        messages.push({ role: 'user', content: toolResults })
+        chatResult = await chat.sendMessage(toolResultParts)
       }
 
-      // 会話をメモリに自動保存（バックグラウンド）
       if (fullResponse) {
         autoSaveMemory(userMessage, fullResponse, context).catch(() => {})
       }

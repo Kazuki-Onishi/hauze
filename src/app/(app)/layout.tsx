@@ -46,6 +46,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
         channels={channels ?? []}
         profile={profile}
         workspaceName={workspace?.name ?? 'Hauze'}
+        workspaceId={workspace?.id ?? null}
       />
       <main className="flex flex-1 overflow-hidden">{children}</main>
     </div>
